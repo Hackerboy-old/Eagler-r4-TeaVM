@@ -1,0 +1,233 @@
+/*
+ *  Copyright 2026 Alexey Andreev.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+package org.teavm.backend.wasm.intrinsics;
+
+import org.teavm.backend.wasm.BaseWasmFunctionRepository;
+import org.teavm.backend.wasm.WasmFunctionTypes;
+import org.teavm.backend.wasm.generate.WasmGCNameProvider;
+import org.teavm.backend.wasm.generate.classes.WasmGCClassInfoProvider;
+import org.teavm.backend.wasm.generate.classes.WasmGCTypeMapper;
+import org.teavm.backend.wasm.model.WasmArray;
+import org.teavm.backend.wasm.model.WasmFunction;
+import org.teavm.backend.wasm.model.WasmLocal;
+import org.teavm.backend.wasm.model.WasmModule;
+import org.teavm.backend.wasm.model.WasmStructure;
+import org.teavm.backend.wasm.model.WasmTag;
+import org.teavm.backend.wasm.model.WasmType;
+import org.teavm.backend.wasm.model.instruction.WasmInstructionBuilder;
+import org.teavm.backend.wasm.model.instruction.WasmIntBinaryOperation;
+import org.teavm.backend.wasm.model.instruction.WasmIntType;
+import org.teavm.backend.wasm.runtime.WasmGCSupport;
+import org.teavm.model.ClassHierarchy;
+import org.teavm.model.MethodReference;
+import org.teavm.model.ValueType;
+import org.teavm.model.instructions.InvokeInstruction;
+
+public class SystemArrayCopyIntrinsic implements WasmGCInlineIntrinsic {
+    private ClassHierarchy hierarchy;
+    private WasmModule module;
+    private BaseWasmFunctionRepository functions;
+    private WasmGCClassInfoProvider classInfoProvider;
+    private WasmGCTypeMapper typeMapper;
+    private WasmFunctionTypes functionTypes;
+    private WasmGCNameProvider names;
+    private WasmTag exceptionTag;
+
+    private WasmFunction defaultFunction;
+    private WasmFunction argsCheckFunction;
+
+    public SystemArrayCopyIntrinsic(ClassHierarchy hierarchy, WasmModule module, BaseWasmFunctionRepository functions,
+            WasmGCClassInfoProvider classInfoProvider, WasmGCTypeMapper typeMapper, WasmFunctionTypes functionTypes,
+            WasmGCNameProvider names, WasmTag exceptionTag) {
+        this.hierarchy = hierarchy;
+        this.module = module;
+        this.functions = functions;
+        this.classInfoProvider = classInfoProvider;
+        this.typeMapper = typeMapper;
+        this.functionTypes = functionTypes;
+        this.names = names;
+        this.exceptionTag = exceptionTag;
+    }
+
+    @Override
+    public void apply(InvokeInstruction invocation, WasmGCInlineIntrinsicContext context,
+            WasmInstructionBuilder builder) {
+        switch (invocation.getMethod().getName()) {
+            case "arraycopy":
+                generateArrayCopy(invocation, context, builder);
+                break;
+            case "doArrayCopy":
+                generateDoArrayCopy(invocation, context, builder);
+                break;
+            default:
+                throw new IllegalArgumentException();
+        }
+    }
+
+    private void generateArrayCopy(InvokeInstruction invocation, WasmGCInlineIntrinsicContext context,
+            WasmInstructionBuilder builder) {
+        if (!tryGenerateSpecialCase(invocation, context, builder)) {
+            for (int i = 0; i < 5; i++) {
+                context.emitLocal(builder, invocation.getArguments().get(i));
+            }
+            builder.call(getDefaultFunction());
+        }
+    }
+
+    private void generateDoArrayCopy(InvokeInstruction invocation, WasmGCInlineIntrinsicContext context,
+            WasmInstructionBuilder builder) {
+        var classInfoStruct = classInfoProvider.reflectionTypes().classInfo();
+        var objInfo = classInfoProvider.getClassInfo(Object.class.getName());
+
+        var source = invocation.getArguments().get(0);
+        context.emitLocal(builder, source)
+                .structGet(objInfo.getStructure(), WasmGCClassInfoProvider.VT_FIELD_OFFSET)
+                .structGet(objInfo.getVirtualTableStructure(), WasmGCClassInfoProvider.CLASS_FIELD_OFFSET);
+
+        var sourceCls = context.newWasmLocal(classInfoStruct.structure().getReference());
+        builder.teeLocal(sourceCls);
+        context.emitLocal(builder, source);
+        for (var i = 1; i < 5; ++i) {
+            context.emitLocal(builder, invocation.getArguments().get(i));
+        }
+        builder.getLocal(sourceCls)
+                .structGet(classInfoStruct.structure(), classInfoStruct.copyArrayIndex())
+                .callReference(classInfoStruct.copyArrayFunctionType());
+    }
+
+    private boolean tryGenerateSpecialCase(InvokeInstruction invocation, WasmGCInlineIntrinsicContext context,
+            WasmInstructionBuilder builder) {
+        var sourceType = context.types().typeOf(invocation.getArguments().get(0));
+        if (sourceType == null || !(sourceType.valueType instanceof ValueType.Array)) {
+            return false;
+        }
+        var targetType = context.types().typeOf(invocation.getArguments().get(2));
+        if (targetType == null || !(targetType.valueType instanceof ValueType.Array)) {
+            return false;
+        }
+
+        var sourceItemType = ((ValueType.Array) sourceType.valueType).getItemType();
+        var targetItemType = ((ValueType.Array) targetType.valueType).getItemType();
+        if (sourceItemType != targetItemType
+                || !hierarchy.isSuperType(targetItemType, sourceItemType, false)) {
+            return false;
+        }
+
+        var wasmTargetArrayType = (WasmType.CompositeReference) typeMapper.mapType(
+                ValueType.arrayOf(targetItemType));
+        var wasmTargetArrayStruct = (WasmStructure) wasmTargetArrayType.composite;
+        var wasmTargetArrayTypeRef = (WasmType.CompositeReference) wasmTargetArrayStruct.getFields()
+                .get(WasmGCClassInfoProvider.ARRAY_DATA_FIELD_OFFSET).getUnpackedType();
+        if (context.isAsync()) {
+            wasmTargetArrayTypeRef = wasmTargetArrayTypeRef.composite.getReference();
+        }
+        var wasmTargetArray = context.newWasmLocal(wasmTargetArrayTypeRef);
+        context.emitLocal(builder, invocation.getArguments().get(2))
+                .structGet(wasmTargetArrayStruct, WasmGCClassInfoProvider.ARRAY_DATA_FIELD_OFFSET)
+                .setLocal(wasmTargetArray);
+        var targetIndex = invocation.getArguments().get(3);
+
+        var wasmSourceArrayType = (WasmType.CompositeReference) typeMapper.mapType(
+                ValueType.arrayOf(sourceItemType));
+        var wasmSourceArrayStruct = (WasmStructure) wasmSourceArrayType.composite;
+        var wasmSourceArrayTypeRef = (WasmType.CompositeReference) wasmSourceArrayStruct.getFields()
+                .get(WasmGCClassInfoProvider.ARRAY_DATA_FIELD_OFFSET).getUnpackedType();
+        if (context.isAsync()) {
+            wasmSourceArrayTypeRef = wasmSourceArrayTypeRef.composite.getReference();
+        }
+        var wasmSourceArray = context.newWasmLocal(wasmSourceArrayTypeRef);
+        context.emitLocal(builder, invocation.getArguments().get(0))
+                .structGet(wasmSourceArrayStruct, WasmGCClassInfoProvider.ARRAY_DATA_FIELD_OFFSET)
+                .setLocal(wasmSourceArray);
+        var sourceIndex = invocation.getArguments().get(1);
+        var size = invocation.getArguments().get(4);
+
+        context.emitLocal(builder.getLocal(wasmTargetArray), targetIndex).getLocal(wasmSourceArray);
+        context.emitLocals(builder, sourceIndex, size)
+                .call(getArgsCheckFunction());
+
+        context.emitLocal(builder.getLocal(wasmTargetArray), targetIndex).getLocal(wasmSourceArray);
+        context.emitLocals(builder, sourceIndex, size)
+                .arrayCopy((WasmArray) wasmTargetArrayTypeRef.composite, (WasmArray) wasmSourceArrayTypeRef.composite);
+
+        return true;
+    }
+
+    private WasmFunction getArgsCheckFunction() {
+        if (argsCheckFunction == null) {
+            argsCheckFunction = createArgsCheckFunction();
+        }
+        return argsCheckFunction;
+    }
+
+    private WasmFunction createArgsCheckFunction() {
+        var function = new WasmFunction(functionTypes.of(null,
+                WasmType.ARRAY, WasmType.INT32, WasmType.ARRAY,
+                WasmType.INT32, WasmType.INT32));
+        function.setName(names.topLevel("teavm@checkArrayCopy"));
+        module.functions.add(function);
+
+        var targetArrayLocal = new WasmLocal(WasmType.ARRAY, "targetArray");
+        var targetArrayIndexLocal = new WasmLocal(WasmType.INT32, "targetIndex");
+        var sourceArrayLocal = new WasmLocal(WasmType.ARRAY, "sourceArray");
+        var sourceArrayIndexLocal = new WasmLocal(WasmType.INT32, "sourceIndex");
+        var countLocal = new WasmLocal(WasmType.INT32, "count");
+        function.add(targetArrayLocal);
+        function.add(targetArrayIndexLocal);
+        function.add(sourceArrayLocal);
+        function.add(sourceArrayIndexLocal);
+        function.add(countLocal);
+
+        var body = function.getBody().builder();
+        var blockBody = body.block();
+
+        blockBody.getLocal(targetArrayIndexLocal).i32Const(0)
+                .intBinary(WasmIntType.INT32, WasmIntBinaryOperation.LT_SIGNED)
+                .branch(blockBody);
+        blockBody.getLocal(sourceArrayIndexLocal).i32Const(0)
+                .intBinary(WasmIntType.INT32, WasmIntBinaryOperation.LT_SIGNED)
+                .branch(blockBody);
+        blockBody.getLocal(countLocal).i32Const(0)
+                .intBinary(WasmIntType.INT32, WasmIntBinaryOperation.LT_SIGNED)
+                .branch(blockBody);
+
+        blockBody.getLocal(targetArrayIndexLocal)
+                .getLocal(targetArrayLocal).arrayLength()
+                .getLocal(countLocal).intBinary(WasmIntType.INT32, WasmIntBinaryOperation.SUB)
+                .intBinary(WasmIntType.INT32, WasmIntBinaryOperation.GT_SIGNED)
+                .branch(blockBody);
+        blockBody.getLocal(sourceArrayIndexLocal)
+                .getLocal(sourceArrayLocal).arrayLength()
+                .getLocal(countLocal).intBinary(WasmIntType.INT32, WasmIntBinaryOperation.SUB)
+                .intBinary(WasmIntType.INT32, WasmIntBinaryOperation.GT_SIGNED)
+                .branch(blockBody);
+
+        blockBody.return_();
+
+        var aioobeFunction = functions.forStaticMethod(new MethodReference(WasmGCSupport.class, "aiiobe",
+                ArrayIndexOutOfBoundsException.class));
+        body.call(aioobeFunction).throw_(exceptionTag);
+        return function;
+    }
+
+    private WasmFunction getDefaultFunction() {
+        if (defaultFunction == null) {
+            defaultFunction = functions.forStaticMethod(new MethodReference(System.class,
+                    "arrayCopyImpl", Object.class, int.class, Object.class, int.class, int.class, void.class));
+        }
+        return defaultFunction;
+    }
+}
